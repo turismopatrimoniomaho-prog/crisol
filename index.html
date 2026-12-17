@@ -1,1 +1,236 @@
-index.html
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebAR Trackball REAL - Crisol</title>
+
+<script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/AR-js-org/AR.js/aframe/build/aframe-ar.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
+
+<style>
+body { margin:0; overflow:hidden; }
+</style>
+
+<script>
+
+AFRAME.registerComponent('gesture-handler', {
+
+init: function () {
+
+const el = this.el
+const scene = document.querySelector('a-scene')
+
+let startVec = new THREE.Vector3()
+let currentVec = new THREE.Vector3()
+
+let currentScale = 1
+let startScale = 1
+let isPanning = false
+
+// Convierte coordenadas de pantalla a una esfera virtual
+function projectOnTrackball(x, y) {
+
+const rect = scene.canvas.getBoundingClientRect()
+if (!rect.width || !rect.height) return new THREE.Vector3(0, 0, 1)
+
+let nx = ((x - rect.left) / rect.width) * 2 - 1
+let ny = -((y - rect.top) / rect.height) * 2 + 1
+
+const lengthSq = nx * nx + ny * ny
+let nz = 0
+
+if (lengthSq <= 1) {
+    nz = Math.sqrt(1 - lengthSq)
+} else {
+    const norm = 1 / Math.sqrt(lengthSq)
+    nx *= norm
+    ny *= norm
+    nz = 0
+}
+
+return new THREE.Vector3(nx, ny, nz).normalize()
+
+}
+
+scene.addEventListener("loaded", () => {
+
+if (scene.renderer) {
+    scene.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    scene.renderer.toneMappingExposure = 0.92
+}
+
+const hammer = new Hammer(scene.canvas, {
+    recognizers: [
+        [Hammer.Pan, { direction: Hammer.DIRECTION_ALL, threshold: 4 }],
+        [Hammer.Pinch, { enable: true }]
+    ]
+})
+
+hammer.get('pinch').recognizeWith(hammer.get('pan'))
+
+// INICIO DE ARRASTRE
+hammer.on("panstart", (ev) => {
+    if (ev.pointers && ev.pointers.length > 1) {
+        isPanning = false
+        return
+    }
+    isPanning = true
+    startVec.copy(projectOnTrackball(ev.center.x, ev.center.y))
+})
+
+// MOVIMIENTO SUAVE CON UN DEDO
+hammer.on("pan", (ev) => {
+    if (!isPanning || (ev.pointers && ev.pointers.length > 1)) return
+
+    currentVec.copy(projectOnTrackball(ev.center.x, ev.center.y))
+
+    const axis = new THREE.Vector3().crossVectors(startVec, currentVec)
+    const rawAngle = startVec.angleTo(currentVec)
+
+    // Evita saltos por micro-movimientos o lecturas erráticas
+    if (axis.lengthSq() > 0.0005 && rawAngle > 0.002) {
+        axis.normalize()
+
+        // Factor moderado (0.85) para mayor control en pantalla táctil
+        const angle = Math.min(rawAngle * 0.85, 0.25)
+        const targetQuat = new THREE.Quaternion().setFromAxisAngle(axis, angle)
+
+        // Suavizado progresivo (slerp) para evitar tirones bruscos
+        const smoothQuat = new THREE.Quaternion().slerpQuaternions(
+            new THREE.Quaternion(),
+            targetQuat,
+            0.75
+        )
+
+        el.object3D.quaternion.premultiply(smoothQuat)
+        el.object3D.quaternion.normalize()
+        startVec.copy(currentVec)
+    }
+})
+
+hammer.on("panend pancancel", () => {
+    isPanning = false
+})
+
+// ZOOM CON DOS DEDOS
+hammer.on("pinchstart", () => {
+    isPanning = false
+    startScale = currentScale
+})
+
+hammer.on("pinch", (ev) => {
+    const nextScale = startScale * ev.scale
+    currentScale = Math.max(0.3, Math.min(nextScale, 4))
+
+    el.setAttribute("scale", {
+        x: currentScale,
+        y: currentScale,
+        z: currentScale
+    })
+})
+
+hammer.on("pinchend pinchcancel", () => {
+    startScale = currentScale
+})
+
+})
+
+}
+
+})
+
+// Atenúa reflejos y exceso de luz en caras orientadas hacia arriba
+AFRAME.registerComponent('balance-material', {
+  init: function () {
+    this.el.addEventListener('model-loaded', () => {
+      const mesh = this.el.getObject3D('mesh');
+      if (!mesh) return;
+      mesh.traverse((node) => {
+        if (node.isMesh && node.material) {
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          mats.forEach((mat) => {
+            if ('envMapIntensity' in mat) mat.envMapIntensity = 0.35;
+            if ('roughness' in mat && mat.roughness < 0.85) mat.roughness = 0.85;
+
+            const prevOnBeforeCompile = mat.onBeforeCompile;
+            mat.onBeforeCompile = (shader, renderer) => {
+              if (prevOnBeforeCompile) prevOnBeforeCompile(shader, renderer);
+              shader.vertexShader = shader.vertexShader
+                .replace(
+                  '#include <common>',
+                  `#include <common>
+                   varying vec3 vWorldNormalTop;`
+                )
+                .replace(
+                  '#include <worldpos_vertex>',
+                  `#include <worldpos_vertex>
+                   vWorldNormalTop = normalize(mat3(modelMatrix) * objectNormal);`
+                );
+
+              shader.fragmentShader = shader.fragmentShader
+                .replace(
+                  '#include <common>',
+                  `#include <common>
+                   varying vec3 vWorldNormalTop;`
+                )
+                .replace(
+                  '#include <dithering_fragment>',
+                  `float topMask = smoothstep(0.35, 0.9, vWorldNormalTop.y);
+                   gl_FragColor.rgb *= mix(1.0, 0.68, topMask);
+                   #include <dithering_fragment>`
+                );
+            };
+            mat.customProgramCacheKey = () => 'top-face-balance-v1';
+            mat.needsUpdate = true;
+          });
+        }
+      });
+    });
+  }
+});
+
+</script>
+
+</head>
+
+<body>
+
+<a-scene
+embedded
+vr-mode-ui="enabled:false"
+renderer="logarithmicDepthBuffer: true; colorManagement: true;"
+arjs="sourceType: webcam; debugUIEnabled: false;"
+>
+
+<a-assets>
+<a-asset-item id="modelo" src="./crisol.glb"></a-asset-item>
+</a-assets>
+
+<!-- LUCES -->
+<a-entity light="type: ambient; intensity: 0.7; color: #ffffff"></a-entity>
+<a-entity light="type: hemisphere; intensity: 0.75; color: #dddddd; groundColor: #888888"></a-entity>
+<a-entity light="type: directional; intensity: 0.2; color: #ffffff" position="2 4 3"></a-entity>
+<a-entity light="type: directional; intensity: 0.3; color: #ffffff" position="-2 -2 2"></a-entity>
+
+<a-marker type="pattern" url="./pattern-qr-crisol.patt">
+
+<a-entity gesture-handler position="0 0.3 0">
+
+    <a-entity
+    gltf-model="#modelo"
+    balance-material
+    position="0 0 0"
+    scale="1 1 1">
+    </a-entity>
+
+</a-entity>
+
+</a-marker>
+
+<a-entity camera></a-entity>
+
+</a-scene>
+
+</body>
+</html>
